@@ -1,6 +1,6 @@
-
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+
 
 @dataclass
 class Driver:
@@ -9,6 +9,11 @@ class Driver:
     city: str
     car_class: str
     rating: float
+    car_model: str
+    driving_experience_years: int
+    registered_on: date
+    is_active: bool
+
 
 @dataclass
 class Ride:
@@ -22,4 +27,10 @@ class Ride:
     status: str
     distance_km: float
     price: float
-    rating: int
+    rating: int | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    duration_minutes: float | None
+    passenger_count: int
+    payment_method: str
+    surge_multiplier: float
