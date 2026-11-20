@@ -1,2 +1,5 @@
+from .generator.batch import run_batch
+
+
 def main() -> None:
-    print("Hello from taxi-analytics!")
+    run_batch()

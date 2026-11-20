@@ -1,0 +1,114 @@
+from dataclasses import astuple, fields
+from datetime import UTC, date, datetime, timedelta
+from random import Random
+from uuid import uuid4
+
+import clickhouse_connect
+
+from .config import get_settings
+from .models import Driver, Ride
+
+
+CITY = "Владивосток"
+DRIVERS = (
+    Driver("drv-001", "Анна", CITY, "economy", 4.8, "Toyota Aqua", 6, date(2024, 5, 12), True),
+    Driver("drv-002", "Илья", CITY, "economy", 4.7, "Honda Fit", 4, date(2025, 2, 4), True),
+    Driver("drv-003", "Мария", CITY, "comfort", 4.9, "Toyota Corolla", 8, date(2023, 9, 7), True),
+    Driver("drv-004", "Денис", CITY, "comfort", 4.8, "Toyota Camry", 10, date(2023, 6, 18), True),
+)
+ROUTES = (
+    ("Центр", "Вторая Речка", 8.0),
+    ("Центр", "Чуркин", 6.0),
+    ("Первая Речка", "Центр", 4.0),
+    ("Снеговая Падь", "Центр", 11.0),
+    ("Чуркин", "ДВФУ", 16.0),
+)
+
+
+def generate_rides(count: int, seed: int, now: datetime) -> list[Ride]:
+    rng = Random(seed)
+    rides = []
+
+    for _ in range(count):
+        driver = rng.choice(DRIVERS)
+        pickup, dropoff, base_distance = rng.choice(ROUTES)
+        if rng.random() < 0.5:
+            pickup, dropoff = dropoff, pickup
+
+        requested_at = now - timedelta(minutes=rng.randint(120, 1440))
+        distance = round(base_distance * rng.uniform(0.9, 1.15), 2)
+        cancelled = rng.random() < 0.08
+        started_at = None
+        finished_at = None
+        duration = None
+        rating = None
+        price = 0.0
+
+        if not cancelled:
+            duration = round(5 + distance * rng.uniform(1.8, 3.0), 1)
+            started_at = requested_at + timedelta(minutes=rng.randint(2, 10))
+            finished_at = started_at + timedelta(minutes=duration)
+            base_price, per_km = (150, 30) if driver.car_class == "economy" else (230, 40)
+            price = round(base_price + distance * per_km, 2)
+            rating = rng.choices([3, 4, 5, None], weights=[2, 18, 70, 10])[0]
+
+        rides.append(
+            Ride(
+                ride_id=str(uuid4()),
+                requested_at=requested_at,
+                driver_id=driver.driver_id,
+                city=driver.city,
+                pickup_zone=pickup,
+                dropoff_zone=dropoff,
+                car_class=driver.car_class,
+                status="cancelled" if cancelled else "completed",
+                distance_km=distance,
+                price=price,
+                rating=rating,
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_minutes=duration,
+                passenger_count=rng.randint(1, 4),
+                payment_method=rng.choice(("card", "cash")),
+                surge_multiplier=1.0,
+            )
+        )
+
+    return rides
+
+
+def run_batch() -> None:
+    settings = get_settings()
+    config = settings.clickhouse
+    rides = generate_rides(
+        settings.generator.batch_size,
+        settings.generator.seed,
+        datetime.now(UTC),
+    )
+    client = clickhouse_connect.get_client(
+        host=config.host,
+        port=config.port,
+        username=config.user,
+        password=config.password,
+        database=config.database,
+    )
+
+    try:
+        existing_ids = {row[0] for row in client.query("SELECT driver_id FROM drivers").result_rows}
+        new_drivers = [driver for driver in DRIVERS if driver.driver_id not in existing_ids]
+        if new_drivers:
+            client.insert(
+                "drivers",
+                [astuple(driver) for driver in new_drivers],
+                column_names=[field.name for field in fields(Driver)],
+            )
+
+        client.insert(
+            "rides",
+            [astuple(ride) for ride in rides],
+            column_names=[field.name for field in fields(Ride)],
+        )
+    finally:
+        client.close()
+
+    print(f"Добавлено водителей: {len(new_drivers)}. Записано поездок: {len(rides)}.")
