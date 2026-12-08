@@ -1,21 +1,25 @@
 from dataclasses import astuple, fields
 from datetime import UTC, date, datetime, timedelta
 from random import Random
+from time import sleep
 from uuid import uuid4
 
 import clickhouse_connect
+from clickhouse_connect.driver.client import Client
 
 from .config import get_settings
 from .models import Driver, Ride
 
 
 CITY = "Владивосток"
+
 DRIVERS = (
     Driver("drv-001", "Анна", CITY, "economy", 4.8, "Toyota Aqua", 6, date(2024, 5, 12), True),
     Driver("drv-002", "Илья", CITY, "economy", 4.7, "Honda Fit", 4, date(2025, 2, 4), True),
     Driver("drv-003", "Мария", CITY, "comfort", 4.9, "Toyota Corolla", 8, date(2023, 9, 7), True),
     Driver("drv-004", "Денис", CITY, "comfort", 4.8, "Toyota Camry", 10, date(2023, 6, 18), True),
 )
+
 ROUTES = (
     ("Центр", "Вторая Речка", 8.0),
     ("Центр", "Чуркин", 6.0),
@@ -25,7 +29,9 @@ ROUTES = (
 )
 
 
-def generate_rides(count: int, seed: int, now: datetime) -> list[Ride]:
+def generate_rides(
+    count: int, seed: int, now: datetime, *, live: bool = False
+) -> list[Ride]:
     rng = Random(seed)
     rides = []
 
@@ -35,16 +41,22 @@ def generate_rides(count: int, seed: int, now: datetime) -> list[Ride]:
         if rng.random() < 0.5:
             pickup, dropoff = dropoff, pickup
 
-        requested_at = now - timedelta(minutes=rng.randint(120, 1440))
+        requested_at = now
+        status = "new"
+        if not live:
+            requested_at -= timedelta(minutes=rng.randint(120, 1440))
+
         distance = round(base_distance * rng.uniform(0.9, 1.15), 2)
-        cancelled = rng.random() < 0.08
+        if not live:
+            status = "cancelled" if rng.random() < 0.08 else "completed"
+
         started_at = None
         finished_at = None
         duration = None
         rating = None
         price = 0.0
 
-        if not cancelled:
+        if status == "completed":
             duration = round(5 + distance * rng.uniform(1.8, 3.0), 1)
             started_at = requested_at + timedelta(minutes=rng.randint(2, 10))
             finished_at = started_at + timedelta(minutes=duration)
@@ -61,7 +73,7 @@ def generate_rides(count: int, seed: int, now: datetime) -> list[Ride]:
                 pickup_zone=pickup,
                 dropoff_zone=dropoff,
                 car_class=driver.car_class,
-                status="cancelled" if cancelled else "completed",
+                status=status,
                 distance_km=distance,
                 price=price,
                 rating=rating,
@@ -77,14 +89,14 @@ def generate_rides(count: int, seed: int, now: datetime) -> list[Ride]:
     return rides
 
 
-def run_batch() -> None:
+def run_batch(*, live: bool = False) -> None:
     settings = get_settings()
     config = settings.clickhouse
-    rides = generate_rides(
-        settings.generator.batch_size,
-        settings.generator.seed,
-        datetime.now(UTC),
-    )
+    generator = settings.generator
+
+    if live and generator.interval_seconds == 0:
+        raise ValueError("Для режима --live задайте GENERATOR_INTERVAL_SECONDS больше 0.")
+
     client = clickhouse_connect.get_client(
         host=config.host,
         port=config.port,
@@ -94,7 +106,9 @@ def run_batch() -> None:
     )
 
     try:
-        existing_ids = {row[0] for row in client.query("SELECT driver_id FROM drivers").result_rows}
+        existing_ids = {
+            row[0] for row in client.query("SELECT driver_id FROM drivers").result_rows
+        }
         new_drivers = [driver for driver in DRIVERS if driver.driver_id not in existing_ids]
         if new_drivers:
             client.insert(
@@ -103,12 +117,32 @@ def run_batch() -> None:
                 column_names=[field.name for field in fields(Driver)],
             )
 
-        client.insert(
-            "rides",
-            [astuple(ride) for ride in rides],
-            column_names=[field.name for field in fields(Ride)],
-        )
+        if not live or not client.query("SELECT 1 FROM rides LIMIT 1").result_rows:
+            history = generate_rides(generator.batch_size, generator.seed, datetime.now(UTC))
+            insert_rides(client, history)
+            print(
+                f"Добавлено водителей: {len(new_drivers)}. Записано поездок: {len(history)}.",
+                flush=True,
+            )
+
+        if live:
+            live_rng = Random(generator.seed)
+            print("Живая генерация запущена. Для остановки нажмите Ctrl+C.", flush=True)
+
+            while True:
+                rides = generate_rides(
+                    1, live_rng.getrandbits(64), datetime.now(UTC), live=True
+                )
+                insert_rides(client, rides)
+                print(f"Добавлен заказ: {rides[0].requested_at.isoformat()}", flush=True)
+                sleep(generator.interval_seconds)
     finally:
         client.close()
 
-    print(f"Добавлено водителей: {len(new_drivers)}. Записано поездок: {len(rides)}.")
+
+def insert_rides(client: Client, rides: list[Ride]) -> None:
+    client.insert(
+        "rides",
+        [astuple(ride) for ride in rides],
+        column_names=[field.name for field in fields(Ride)],
+    )
