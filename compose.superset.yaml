@@ -1,0 +1,68 @@
+x-superset: &superset
+  image: taxi-analytics-superset
+  build: ./superset
+  environment:
+    SUPERSET_CONFIG_PATH: /app/taxi/superset_config.py
+    SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Set SUPERSET_SECRET_KEY in .env}
+    SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?Set SUPERSET_ADMIN_PASSWORD in .env}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: superset
+      POSTGRES_USER: superset
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "superset", "-d", "superset"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+
+  superset-init:
+    <<: *superset
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - bash
+      - -ec
+      - |
+        superset db upgrade
+        /app/.venv/bin/python - <<'PY'
+        import os
+        from superset.app import create_app
+        from superset.extensions import appbuilder
+
+        app = create_app()
+        with app.app_context():
+            security = appbuilder.sm
+            if not security.find_user(username="admin"):
+                user = security.add_user(
+                    "admin", "Taxi", "Admin", "admin@example.invalid",
+                    security.find_role("Admin"),
+                    os.environ["SUPERSET_ADMIN_PASSWORD"],
+                )
+                if not user:
+                    raise RuntimeError("Не удалось создать администратора Superset")
+        PY
+        superset init
+
+  superset:
+    <<: *superset
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8088:8088"
+
+volumes:
+  postgres_data:
